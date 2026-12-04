@@ -8,6 +8,13 @@ Source: [vashz/dxf-cleaner](https://github.com/vashz/dxf-cleaner) (formerly
 `vashz/nhl-dxf-converter`; GitHub redirects the old name, and an existing clone can switch
 with `git remote set-url origin https://github.com/vashz/dxf-cleaner.git`).
 
+## See it in action
+
+An Illustrator profile exported as two splines comes out as four lines, four arcs and one
+circle, within 0.004 mm of the original, ready to export as an R12 DXF.
+
+![DXF Cleaner converts two splines into four lines, four arcs, and one circle, then exports an R12 DXF.](assets/dxf-cleaner-showcase.gif)
+
 ## Workflow
 
 1. **Open DXF** (or drag & drop a file onto the window)
