@@ -102,7 +102,7 @@ mod tests {
     #[test]
     fn opaque_white_stays_white() {
         let img = downscale(&[255; 8 * 8 * 4], 8, 8, 3);
-        assert!(img.pixels.iter().all(|&p| p == Color32::WHITE));
+        assert!(img.pixels().iter().all(|&p| p == Color32::WHITE));
     }
 
     #[test]
