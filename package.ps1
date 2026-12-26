@@ -15,15 +15,17 @@ function Invoke-Checked([string]$what, [scriptblock]$cmd) {
 $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
 Write-Host "Packaging DXF Cleaner $version"
 
-Invoke-Checked 'cargo test' { cargo test --release --quiet }
-Invoke-Checked 'app build' { cargo build --release }
+# --locked: build with exactly the versions in the Cargo.lock files, and stop if one is
+# out of date with its Cargo.toml (after a version bump, run cargo build first).
+Invoke-Checked 'cargo test' { cargo test --release --locked --quiet }
+Invoke-Checked 'app build' { cargo build --release --locked }
 
 $app = Join-Path $PSScriptRoot 'target\release\dxf-cleaner.exe'
 $cli = Join-Path $PSScriptRoot 'target\release\dxf-clean.exe'
 $env:DXF_APP_EXE = $app
 $env:DXF_APP_VERSION = $version
-Invoke-Checked 'installer tests' { cargo test --release --quiet --manifest-path installer\Cargo.toml }
-Invoke-Checked 'installer build' { cargo build --release --manifest-path installer\Cargo.toml }
+Invoke-Checked 'installer tests' { cargo test --release --locked --quiet --manifest-path installer\Cargo.toml }
+Invoke-Checked 'installer build' { cargo build --release --locked --manifest-path installer\Cargo.toml }
 
 $dist = Join-Path $PSScriptRoot 'dist'
 New-Item -ItemType Directory -Force $dist | Out-Null
