@@ -45,3 +45,78 @@ jobs:
             dist/*.zip
           if-no-files-found: error
           retention-days: 14
+
+  # After a version bump lands on main: a draft release with the files built above, for
+  # someone to read through and publish. Does nothing once that version is published.
+  draft-release:
+    name: Draft release
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Create or update the draft
+        shell: bash
+        run: |
+          gh run download "$GITHUB_RUN_ID" --name "dxf-cleaner-$GITHUB_SHA" --dir dist
+          cd dist
+          setup=$(ls nhl-dxf-cleaner-setup-*.exe)
+          version=${setup#nhl-dxf-cleaner-setup-}
+          version=${version%.exe}
+          zip=nhl-dxf-cleaner-$version-portable.zip
+          tag=v$version
+
+          # "true" = draft, "false" = published, empty = no release yet.
+          draft=$(gh release list --limit 1000 --json tagName,isDraft \
+            --jq ".[] | select(.tagName == \"$tag\") | .isDraft")
+          if [ "$draft" = false ]; then
+            echo "$tag is already published, nothing to do." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [ "$draft" = true ]; then
+            # Keep the notes as edited so far, only the checksums at the end are redone.
+            gh release view "$tag" --json body --jq .body | tr -d '\r' | sed '/^SHA-256:$/,$d' > ../notes.md
+          else
+            previous=$(gh release view --json tagName --jq .tagName)
+            # One line per merged pull request, as a starting point.
+            changes=$(gh api "repos/$GH_REPO/releases/generate-notes" -f tag_name="$tag" \
+                -f target_commitish="$GITHUB_SHA" -f previous_tag_name="$previous" --jq .body |
+              sed -nE 's|^\* (.*) by @.* in .*/pull/([0-9]+)$|- \1 (#\2)|p' | sed '/^- Release /d')
+            cat > ../notes.md <<EOF
+          DXF Cleaner: cleans DXF files exported from Adobe Illustrator (and similar) into continuous straight lines and true arcs for cutting machines.
+
+          ## Download
+
+          - **\`$setup\`** (recommended): double-click → Yes. Installs for your Windows account only (no admin rights), adds a Desktop and Start-menu shortcut. Remove it via Settings → Apps → "DXF Cleaner".
+          - **\`$zip\`**: no install, just unzip and run \`DXF Cleaner.exe\`. Also holds \`dxf-clean.exe\`, the command-line version.
+
+          If Windows shows **"Windows protected your PC"**, click **More info → Run anyway** (the program is not code-signed).
+
+          ## Changes since ${previous#v}
+
+          $changes
+
+          Running the $version setup over an older version updates it in place.
+
+          EOF
+          fi
+          {
+            echo 'SHA-256:'
+            sha256sum "$setup" "$zip" | while read -r sum file; do echo "- \`$file\`: \`${sum^^}\`"; done
+          } >> ../notes.md
+
+          if [ "$draft" = true ]; then
+            gh release upload "$tag" "$setup" "$zip" --clobber
+            gh release edit "$tag" --target "$GITHUB_SHA" --notes-file ../notes.md
+          else
+            gh release create "$tag" "$setup" "$zip" --draft --target "$GITHUB_SHA" \
+              --title "DXF Cleaner $version" --notes-file ../notes.md
+          fi
+          echo "Draft $tag is ready to check and publish: $GITHUB_SERVER_URL/$GH_REPO/releases" | tee -a "$GITHUB_STEP_SUMMARY"
