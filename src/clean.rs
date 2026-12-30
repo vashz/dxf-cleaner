@@ -73,6 +73,12 @@ struct Fitted {
     seg: Seg,
     /// Points on the original geometry this segment replaces, in order from `seg.a` to `seg.b`.
     original: Vec<P>,
+    /// For a segment fitted to vertices, the midpoints of the original straight lines between
+    /// them, which is where those lines stray furthest from an arc. They must stay within the
+    /// tolerance like any other sample, but are kept apart because they do not decide where an
+    /// arc goes unless they have to (see [`fit_arc`]): a tessellated circle keeps the radius
+    /// through its vertices.
+    midpoints: Vec<P>,
 }
 
 /// Merged segments keep at most this many original samples.
@@ -80,45 +86,75 @@ const MAX_ORIGINAL: usize = 400;
 
 impl Fitted {
     fn new(seg: Seg, original: Vec<P>) -> Fitted {
-        Fitted { seg, original }
+        Fitted { seg, original, midpoints: Vec::new() }
+    }
+
+    /// A segment fitted to a tessellated outline: `vertices` joined by straight lines.
+    fn tessellated(seg: Seg, vertices: &[P]) -> Fitted {
+        let midpoints = vertices.windows(2).map(|w| w[0].lerp(w[1], 0.5)).collect();
+        Fitted { seg, original: vertices.to_vec(), midpoints }
     }
 
     /// A segment that is itself original geometry (a line, an arc, a polyline span), sampled
     /// from its own points.
     fn exact(seg: Seg) -> Fitted {
-        let original = seg.samples(if seg.is_line() { 2 } else { 8 });
-        Fitted { seg, original }
+        Fitted::new(seg, seg.samples(if seg.is_line() { 2 } else { 8 }))
     }
 
     fn reversed(&self) -> Fitted {
-        let mut original = self.original.clone();
-        original.reverse();
-        Fitted { seg: self.seg.reversed(), original }
+        let mut f = Fitted { seg: self.seg.reversed(), ..self.clone() };
+        f.original.reverse();
+        f.midpoints.reverse();
+        f
     }
 
     /// Moves the segment and its original samples by `d`.
     fn translate(&mut self, d: P) {
         self.seg.a = self.seg.a + d;
         self.seg.b = self.seg.b + d;
-        for q in &mut self.original {
+        for q in self.original.iter_mut().chain(&mut self.midpoints) {
             *q = *q + d;
         }
     }
 
-    /// Whether every original sample lies within `tol` of the segment. A sample whose distance
-    /// cannot be measured (NaN) fails.
-    fn traces_original(&self, tol: f64) -> bool {
-        self.original.iter().all(|q| self.seg.dist_to(*q) <= tol)
+    /// Every point that must stay within the tolerance, and that the Deviation is measured at.
+    fn measured(&self) -> impl Iterator<Item = &P> {
+        self.original.iter().chain(&self.midpoints)
     }
 
-    /// The segment split at its midpoint, each half keeping the original samples nearest to it.
+    /// Whether everything this segment replaces lies within `tol` of it.
+    fn traces_original(&self, tol: f64) -> bool {
+        self.replaceable_by(&self.seg, tol)
+    }
+
+    /// Whether everything this segment replaces lies within `tol` of `s`. A point whose distance
+    /// cannot be measured (NaN) fails.
+    fn replaceable_by(&self, s: &Seg, tol: f64) -> bool {
+        let near = |q: &P| s.dist_to(*q) <= tol;
+        // a midpoint is never further from a straight line than the vertices either side of it
+        self.original.iter().all(near) && (s.is_line() || self.midpoints.iter().all(near))
+    }
+
+    /// The segment split at its midpoint, each half keeping the original points nearest to it.
     fn halves(&self) -> (Fitted, Fitted) {
         let s = &self.seg;
         let m = s.midpoint();
         let bulge = (s.bulge.atan() / 2.0).tan();
         let (h1, h2) = (Seg::new(s.a, m, bulge), Seg::new(m, s.b, bulge));
-        let (o1, o2): (Vec<P>, Vec<P>) = self.original.iter().partition(|q| h1.dist_to(**q) <= h2.dist_to(**q));
-        (Fitted::new(h1, o1), Fitted::new(h2, o2))
+        let nearest = |pts: &[P]| -> (Vec<P>, Vec<P>) { pts.iter().partition(|q| h1.dist_to(**q) <= h2.dist_to(**q)) };
+        let ((o1, o2), (m1, m2)) = (nearest(&self.original), nearest(&self.midpoints));
+        (Fitted { seg: h1, original: o1, midpoints: m1 }, Fitted { seg: h2, original: o2, midpoints: m2 })
+    }
+
+    /// Merges `next`, which starts where this segment ends, into this one if a single segment can
+    /// replace both within `tol` (see [`try_merge`]). Returns whether it did.
+    fn absorb(&mut self, next: &Fitted, tol: f64) -> bool {
+        let Some(mut merged) = try_merge(self, next, tol) else { return false };
+        // moved, not copied, so a long run of merges stays fast without thinning them
+        merged.midpoints = std::mem::take(&mut self.midpoints);
+        merged.midpoints.extend_from_slice(&next.midpoints);
+        *self = merged;
+        true
     }
 
     /// The original samples of `a` followed by those of `b`, thinned to at most `MAX_ORIGINAL`.
@@ -294,10 +330,10 @@ impl Shape {
             Shape::Circle { c, r, .. } => BBox { min: *c - p(*r, *r), max: *c + p(*r, *r) },
         }
     }
-    /// The furthest any original sample lies from the shape, in drawing units.
+    /// The furthest any measured original point lies from the shape, in drawing units.
     fn deviation(&self) -> f64 {
         match self {
-            Shape::Path(path) => path.segs.iter().flat_map(|f| f.original.iter().map(|q| f.seg.dist_to(*q))).fold(0.0, f64::max),
+            Shape::Path(path) => path.segs.iter().flat_map(|f| f.measured().map(|q| f.seg.dist_to(*q))).fold(0.0, f64::max),
             Shape::Circle { deviation, .. } => *deviation,
         }
     }
@@ -392,6 +428,18 @@ fn best_arc(a: P, b: P, init_bulge: f64, samples: &[P], tol: f64) -> (f64, f64) 
     }
     let (bx, bf) = if f1 < f2 { (x1, f1) } else { (x2, f2) };
     if bf < d0 { (bx, bf) } else { (init_bulge, d0) }
+}
+
+/// The arc from `a` to `b` that fits the original geometry best. Its samples decide where the arc
+/// goes, so one through the vertices of a tessellated outline keeps its radius. The midpoints
+/// between those vertices only count if that arc would leave one of them further than `tol` away.
+fn fit_arc<'a>(a: P, b: P, init_bulge: f64, original: &[P], midpoints: impl Iterator<Item = &'a P> + Clone, tol: f64) -> Seg {
+    let s = Seg::new(a, b, best_arc(a, b, init_bulge, original, tol).0);
+    if midpoints.clone().all(|q| s.dist_to(*q) <= tol) {
+        return s;
+    }
+    let all: Vec<P> = original.iter().copied().chain(midpoints.copied()).collect();
+    Seg::new(a, b, best_arc(a, b, init_bulge, &all, tol).0)
 }
 
 fn biarc(p1: P, t1: P, p2: P, t2: P) -> Option<(Seg, Seg)> {
@@ -594,13 +642,13 @@ fn fit_points(pts: &[P], tol: f64) -> Vec<Fitted> {
         }
         match ja {
             Some((j, bu)) if j > jl => {
-                let original = q[i..=j].to_vec();
-                let (bu, _) = best_arc(q[i], q[j], bu, &original, tol);
-                out.push(Fitted::new(Seg::new(q[i], q[j], bu), original));
+                let mut f = Fitted::tessellated(Seg::new(q[i], q[j], bu), &q[i..=j]);
+                f.seg = fit_arc(q[i], q[j], bu, &f.original, f.midpoints.iter(), tol);
+                out.push(f);
                 i = j;
             }
             _ => {
-                out.push(Fitted::new(Seg::new(q[i], q[jl], 0.0), q[i..=jl].to_vec()));
+                out.push(Fitted::tessellated(Seg::new(q[i], q[jl], 0.0), &q[i..=jl]));
                 i = jl;
             }
         }
@@ -695,11 +743,14 @@ fn fit_span(span: &Span, tol: f64, segs: &mut Vec<Fitted>) {
 
 // ---------------------------------------------------------------- merging
 
+/// The one segment that replaces both `f1` and `f2` within `tol`, if there is one. Its midpoints
+/// are left empty: [`Fitted::absorb`] moves them over.
 fn try_merge(f1: &Fitted, f2: &Fitted, tol: f64) -> Option<Fitted> {
     let (s1, s2) = (&f1.seg, &f2.seg);
     let l1 = s1.is_line();
     let l2 = s2.is_line();
     let original = Fitted::merged_original(f1, f2);
+    let midpoints = f1.midpoints.iter().chain(&f2.midpoints);
     let cand = if l1 && l2 {
         if (s1.b - s1.a).dot(s2.b - s2.a) <= 0.0 {
             return None;
@@ -720,9 +771,7 @@ fn try_merge(f1: &Fitted, f2: &Fitted, tol: f64) -> Option<Fitted> {
         if (a1.r - a2.r).abs() > 2.0 * tol || a1.c.dist(a2.c) > 2.0 * tol {
             return None;
         }
-        let bu0 = (total / 4.0).tan();
-        let (bu, _) = best_arc(s1.a, s2.b, bu0, &original, tol);
-        Seg::new(s1.a, s2.b, bu)
+        fit_arc(s1.a, s2.b, (total / 4.0).tan(), &original, midpoints, tol)
     } else {
         // one arc + one (short) line: absorb the line into the arc if it lies on the same circle
         let arc_seg = if l1 { s2 } else { s1 };
@@ -734,18 +783,16 @@ fn try_merge(f1: &Fitted, f2: &Fitted, tol: f64) -> Option<Fitted> {
         if total.abs() >= 2.0 * PI - 1e-3 {
             return None;
         }
-        let (bu, _) = best_arc(s1.a, s2.b, bu0, &original, tol);
-        Seg::new(s1.a, s2.b, bu)
+        fit_arc(s1.a, s2.b, bu0, &original, midpoints, tol)
     };
-    // validate both ways
-    let merged = Fitted::new(cand, original);
-    if !merged.traces_original(tol) {
+    // validate both ways, against all samples of both: thinning may have dropped the one that strays
+    if !f1.replaceable_by(&cand, tol) || !f2.replaceable_by(&cand, tol) {
         return None;
     }
     if cand.samples(12).iter().any(|q| dist_to_segs(*q, [s1, s2]) > tol) {
         return None;
     }
-    Some(merged)
+    Some(Fitted::new(cand, original))
 }
 
 impl Path {
@@ -767,30 +814,25 @@ impl Path {
             if let Some(a) = carried_start.take() {
                 f.seg.a = a;
             }
-            if let Some(last) = out.last() {
-                if let Some(m) = try_merge(last, &f, tol) {
-                    *out.last_mut().unwrap() = m;
-                    continue;
-                }
+            if out.last_mut().is_some_and(|last| last.absorb(&f, tol)) {
+                continue;
             }
             out.push(f);
         }
         if self.closed {
             while out.len() >= 2 {
-                let last = out.last().unwrap();
-                match try_merge(last, &out[0], tol) {
-                    Some(m) => {
-                        out.pop();
-                        out[0] = m;
-                    }
-                    None => break,
+                let mut last = out.pop().unwrap();
+                if !last.absorb(&out[0], tol) {
+                    out.push(last);
+                    break;
                 }
+                out[0] = last;
             }
         }
         self.segs = out;
     }
 
-    /// The circle this closed path traces, if every original sample lies on it within `tol`.
+    /// The circle this closed path traces, if everything it replaces lies on it within `tol`.
     fn as_circle(&self, tol: f64) -> Option<(P, f64)> {
         if !self.closed || self.segs.is_empty() {
             return None;
@@ -819,7 +861,12 @@ impl Path {
         }
         // prefer the arcs' own (designed) radius; fall back to the min-max radius
         let r_avg = infos.iter().map(|ai| ai.r * ai.sweep.abs()).sum::<f64>() / infos.iter().map(|ai| ai.sweep.abs()).sum::<f64>();
-        let r = if (dmax - r_avg).abs().max((r_avg - dmin).abs()) <= tol * 0.5 { r_avg } else { (dmax + dmin) / 2.0 };
+        let mut r = if (dmax - r_avg).abs().max((r_avg - dmin).abs()) <= tol * 0.5 { r_avg } else { (dmax + dmin) / 2.0 };
+        // midpoints of straight lines only count when that leaves one of them too far away
+        let midpoints = || self.segs.iter().flat_map(|f| &f.midpoints).map(|q| q.dist(c));
+        if midpoints().any(|d| (d - r).abs() > tol) {
+            r = (midpoints().fold(dmax, f64::max) + midpoints().fold(dmin, f64::min)) / 2.0;
+        }
         let mut total = 0.0;
         for f in &self.segs {
             let s = &f.seg;
@@ -832,8 +879,8 @@ impl Path {
             } else {
                 total += s.sweep();
             }
-            // verify against the original samples
-            for q in f.original.iter().chain([&s.a, &s.b]) {
+            // verify against everything the segment replaces
+            for q in f.measured().chain([&s.a, &s.b]) {
                 if (q.dist(c) - r).abs() > tol {
                     return None;
                 }
@@ -845,9 +892,9 @@ impl Path {
         Some((c, r))
     }
 
-    /// The furthest any original sample of this path lies from the circle.
+    /// The furthest any measured original point of this path lies from the circle.
     fn deviation_from_circle(&self, c: P, r: f64) -> f64 {
-        self.segs.iter().flat_map(|f| &f.original).map(|q| (q.dist(c) - r).abs()).fold(0.0, f64::max)
+        self.segs.iter().flat_map(Fitted::measured).map(|q| (q.dist(c) - r).abs()).fold(0.0, f64::max)
     }
 }
 
@@ -998,8 +1045,8 @@ fn meet(left: Fitted, right: Fitted, tol: f64) -> Vec<Fitted> {
         return vec![left, right];
     }
     let m = left.seg.b.lerp(right.seg.a, 0.5);
-    let l2 = Fitted::new(Seg { b: m, ..left.seg }, left.original.clone());
-    let r2 = Fitted::new(Seg { a: m, ..right.seg }, right.original.clone());
+    let l2 = Fitted { seg: Seg { b: m, ..left.seg }, ..left.clone() };
+    let r2 = Fitted { seg: Seg { a: m, ..right.seg }, ..right.clone() };
     if gap <= negligible(tol) || (stays_near(&l2, &left.seg, tol) && stays_near(&r2, &right.seg, tol)) {
         vec![l2, r2]
     } else {
@@ -1216,6 +1263,116 @@ mod tests {
             }
             other => panic!("expected circle, got {other:?}"),
         }
+    }
+
+    /// The corners `from..=to` of a regular 36-gon of radius 10 around the origin.
+    fn corners_of_36(from: usize, to: usize) -> Vec<P> {
+        (from..=to).map(|i| on_circle(10.0, i as f64 * 10.0)).collect()
+    }
+
+    fn straight_poly(pts: Vec<P>, closed: bool) -> Entity {
+        let bulges = vec![0.0; pts.len()];
+        ent(Geom::Poly { pts, bulges, closed })
+    }
+
+    /// The 36-gon's edge midpoints are this far inside the circle through its corners: 0.0381.
+    fn assert_reports_the_36_gons_edge_midpoints(res: &CleanResult) {
+        let sagitta = 10.0 * (1.0 - 5f64.to_radians().cos());
+        assert!((res.stats.max_deviation - sagitta).abs() < 1e-9, "expected {sagitta}: {:?}", res.stats);
+    }
+
+    fn assert_circle_through_the_36_gons_corners(res: &CleanResult) {
+        match res.shapes[..] {
+            [Shape::Circle { c, r, .. }] => assert!(c.len() < 1e-9 && (r - 10.0).abs() < 1e-9, "c = {c:?}, r = {r}"),
+            _ => panic!("expected one circle: {:?}", res.shapes),
+        }
+    }
+
+    #[test]
+    fn a_tessellated_circle_reports_how_far_its_straight_edges_stray() {
+        let res = cleaned(vec![straight_poly(corners_of_36(0, 35), true)]);
+        assert_circle_through_the_36_gons_corners(&res);
+        assert_reports_the_36_gons_edge_midpoints(&res);
+    }
+
+    #[test]
+    fn a_tessellated_arc_reports_how_far_its_straight_edges_stray() {
+        let res = cleaned(vec![straight_poly(corners_of_36(0, 18), false)]);
+        assert_eq!((res.stats.open_paths, res.stats.arcs, res.stats.lines), (1, 1, 0), "{:?}", res.stats);
+        let arc = only_path(&res).segs().next().unwrap().arc().unwrap();
+        assert!((arc.r - 10.0).abs() < 1e-9, "the arc goes through the corners: {arc:?}");
+        assert_reports_the_36_gons_edge_midpoints(&res);
+    }
+
+    #[test]
+    fn a_tessellated_circle_joined_from_runs_still_reports_its_straight_edges() {
+        // three runs, the middle one drawn backwards: they are turned round, joined and merged
+        let mut backwards = corners_of_36(10, 25);
+        backwards.reverse();
+        let runs = [corners_of_36(0, 10), backwards, corners_of_36(25, 36)];
+        let res = cleaned(runs.map(|pts| straight_poly(pts, false)).to_vec());
+        assert_circle_through_the_36_gons_corners(&res);
+        assert_reports_the_36_gons_edge_midpoints(&res);
+    }
+
+    /// A tessellated circle of radius 50, in 2° steps, with a flat of `flat` degrees across it.
+    fn d_shape(flat: usize) -> Vec<P> {
+        (0..=(360 - flat) / 2).map(|i| on_circle(50.0, (flat / 2 + 2 * i) as f64)).collect()
+    }
+
+    #[test]
+    fn a_flat_on_a_tessellated_circle_is_kept_wherever_the_outline_starts() {
+        // flats 0.12, 0.76 and 1.94 mm deep: all well past the tolerance
+        for flat in [8, 20, 32] {
+            let pts = d_shape(flat);
+            let chord = pts[0].dist(pts[pts.len() - 1]);
+            for start in 0..pts.len() {
+                let mut pts = pts.clone();
+                pts.rotate_left(start);
+                let res = cleaned(vec![straight_poly(pts, true)]);
+                let s = &res.stats;
+                assert_eq!((s.closed_paths, s.circles, s.lines, s.arcs), (1, 0, 1, 1), "{flat}° flat, start {start}: {s:?}");
+                assert!(s.max_deviation <= 0.05 + 1e-9, "{flat}° flat, start {start}: {s:?}");
+                let line = only_path(&res).segs().find(|s| s.is_line()).unwrap();
+                assert!((line.chord() - chord).abs() < 1e-6, "{flat}° flat, start {start}: {line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_flat_drawn_as_a_line_is_kept_between_finely_tessellated_arcs() {
+        // more vertices than a merged segment keeps as samples: thinning must not lose the flat
+        for steps in [400, 401] {
+            let arc = |from: f64| -> Vec<P> { (0..=steps).map(|i| on_circle(50.0, from + 175.0 * i as f64 / steps as f64)).collect() };
+            let (before, after) = (arc(180.0), arc(5.0));
+            let flat = line(before[steps], after[0]);
+            let res = cleaned(vec![straight_poly(before, false), flat, straight_poly(after, false)]);
+            let s = &res.stats;
+            assert_eq!((s.closed_paths, s.circles, s.lines, s.arcs), (1, 0, 1, 1), "{steps} steps: {s:?}");
+        }
+    }
+
+    #[test]
+    fn tessellated_curves_stay_within_the_tolerance_at_their_edge_midpoints() {
+        // ellipses, whose arcs are fitted right up to the tolerance, with edges of every coarseness
+        for steps in (20..200).step_by(4).chain([63]) {
+            let pts = (0..steps).map(|i| {
+                let a = i as f64 / steps as f64 * 2.0 * PI;
+                p(60.0 * a.cos(), 40.0 * a.sin())
+            });
+            let res = cleaned(vec![straight_poly(pts.collect(), true)]);
+            assert!(res.stats.max_deviation <= 0.05 + 1e-9, "{steps} steps: {:?}", res.stats);
+        }
+    }
+
+    #[test]
+    fn an_uneven_tessellated_circle_shrinks_off_its_vertices_to_stay_within_the_tolerance() {
+        // a 32-gon's edge midpoints are 0.048 inside radius 10. With two corners 0.006 further in,
+        // the one between them is 0.054 inside: a circle through the other corners is too far away
+        let corner = |i: usize| on_circle(if i == 4 || i == 5 { 9.994 } else { 10.0 }, i as f64 * 360.0 / 32.0);
+        let res = cleaned(vec![straight_poly((0..32).map(corner).collect(), true)]);
+        assert_eq!((res.stats.circles, res.shapes.len()), (1, 1), "{:?}", res.stats);
+        assert!(res.stats.max_deviation <= 0.05, "{:?}", res.stats);
     }
 
     #[test]
@@ -1504,29 +1661,41 @@ mod tests {
         assert!(arc.original.iter().all(|q| (q.len() - 10.0).abs() < 1e-9), "{:?}", arc.original);
     }
 
+    /// The quarter arc, fitted to 7 vertices on it.
+    fn tessellated_quarter_arc() -> Fitted {
+        Fitted::tessellated(quarter_arc(), &quarter_arc().samples(6))
+    }
+
+    #[test]
+    fn a_segment_fitted_to_vertices_keeps_the_midpoints_between_them() {
+        let f = Fitted::tessellated(Seg::new(p(0.0, 0.0), p(6.0, 0.0), 0.0), &[p(0.0, 0.0), p(4.0, 0.0), p(6.0, 0.0)]);
+        assert_eq!(f.original, vec![p(0.0, 0.0), p(4.0, 0.0), p(6.0, 0.0)]);
+        assert_eq!(f.midpoints, vec![p(2.0, 0.0), p(5.0, 0.0)]);
+    }
+
     #[test]
     fn reversed_runs_the_original_samples_backwards() {
-        let f = Fitted::exact(quarter_arc());
+        let f = tessellated_quarter_arc();
         let r = f.reversed();
         assert_eq!((r.seg.a, r.seg.b, r.seg.bulge), (f.seg.b, f.seg.a, -f.seg.bulge));
-        let mut back = r.original.clone();
-        back.reverse();
-        assert_eq!(back, f.original);
+        let back = |pts: &[P]| pts.iter().rev().copied().collect::<Vec<P>>();
+        assert_eq!((back(&r.original), back(&r.midpoints)), (f.original, f.midpoints));
     }
 
     #[test]
     fn translate_moves_geometry_and_original_samples_together() {
-        let before = Fitted::exact(quarter_arc());
+        let before = tessellated_quarter_arc();
         let d = p(3.0, -2.0);
         let mut f = before.clone();
         f.translate(d);
         assert_eq!((f.seg.a, f.seg.b, f.seg.bulge), (before.seg.a + d, before.seg.b + d, before.seg.bulge));
-        assert_eq!(f.original, before.original.iter().map(|q| *q + d).collect::<Vec<P>>());
+        let moved = |pts: &[P]| pts.iter().map(|q| *q + d).collect::<Vec<P>>();
+        assert_eq!((f.original, f.midpoints), (moved(&before.original), moved(&before.midpoints)));
     }
 
     #[test]
     fn halves_give_each_original_sample_to_the_nearest_half() {
-        let f = Fitted::exact(quarter_arc());
+        let f = tessellated_quarter_arc();
         let (h1, h2) = f.halves();
         assert_eq!((h1.seg.a, h1.seg.b, h2.seg.b), (f.seg.a, h2.seg.a, f.seg.b));
         assert_eq!(h1.original.len() + h2.original.len(), f.original.len());
@@ -1536,6 +1705,7 @@ mod tests {
             let (d1, d2) = (h1.seg.dist_to(*q), h2.seg.dist_to(*q));
             assert!(if in1 { d1 <= d2 } else { d2 < d1 }, "{q:?} went to the further half");
         }
+        assert_eq!([&h1.midpoints[..], &h2.midpoints[..]], [&f.midpoints[..3], &f.midpoints[3..]]);
     }
 
     #[test]
