@@ -73,6 +73,11 @@ struct Fitted {
     seg: Seg,
     /// Points on the original geometry this segment replaces, in order from `seg.a` to `seg.b`.
     original: Vec<P>,
+    /// For a segment fitted to vertices, the midpoints of the original straight lines between
+    /// them, which is where those lines stray furthest from an arc. They count towards the
+    /// reported Deviation only: in the merge, meet and circle checks they would pull a
+    /// tessellated circle off its vertices to a smaller radius.
+    midpoints: Vec<P>,
 }
 
 /// Merged segments keep at most this many original samples.
@@ -80,29 +85,40 @@ const MAX_ORIGINAL: usize = 400;
 
 impl Fitted {
     fn new(seg: Seg, original: Vec<P>) -> Fitted {
-        Fitted { seg, original }
+        Fitted { seg, original, midpoints: Vec::new() }
+    }
+
+    /// A segment fitted to a tessellated outline: `vertices` joined by straight lines.
+    fn tessellated(seg: Seg, vertices: &[P]) -> Fitted {
+        let midpoints = vertices.windows(2).map(|w| w[0].lerp(w[1], 0.5)).collect();
+        Fitted { seg, original: vertices.to_vec(), midpoints }
     }
 
     /// A segment that is itself original geometry (a line, an arc, a polyline span), sampled
     /// from its own points.
     fn exact(seg: Seg) -> Fitted {
-        let original = seg.samples(if seg.is_line() { 2 } else { 8 });
-        Fitted { seg, original }
+        Fitted::new(seg, seg.samples(if seg.is_line() { 2 } else { 8 }))
     }
 
     fn reversed(&self) -> Fitted {
-        let mut original = self.original.clone();
-        original.reverse();
-        Fitted { seg: self.seg.reversed(), original }
+        let mut f = Fitted { seg: self.seg.reversed(), ..self.clone() };
+        f.original.reverse();
+        f.midpoints.reverse();
+        f
     }
 
     /// Moves the segment and its original samples by `d`.
     fn translate(&mut self, d: P) {
         self.seg.a = self.seg.a + d;
         self.seg.b = self.seg.b + d;
-        for q in &mut self.original {
+        for q in self.original.iter_mut().chain(&mut self.midpoints) {
             *q = *q + d;
         }
+    }
+
+    /// Every point the reported Deviation is measured at.
+    fn measured(&self) -> impl Iterator<Item = &P> {
+        self.original.iter().chain(&self.midpoints)
     }
 
     /// Whether every original sample lies within `tol` of the segment. A sample whose distance
@@ -111,14 +127,26 @@ impl Fitted {
         self.original.iter().all(|q| self.seg.dist_to(*q) <= tol)
     }
 
-    /// The segment split at its midpoint, each half keeping the original samples nearest to it.
+    /// The segment split at its midpoint, each half keeping the original points nearest to it.
     fn halves(&self) -> (Fitted, Fitted) {
         let s = &self.seg;
         let m = s.midpoint();
         let bulge = (s.bulge.atan() / 2.0).tan();
         let (h1, h2) = (Seg::new(s.a, m, bulge), Seg::new(m, s.b, bulge));
-        let (o1, o2): (Vec<P>, Vec<P>) = self.original.iter().partition(|q| h1.dist_to(**q) <= h2.dist_to(**q));
-        (Fitted::new(h1, o1), Fitted::new(h2, o2))
+        let nearest = |pts: &[P]| -> (Vec<P>, Vec<P>) { pts.iter().partition(|q| h1.dist_to(**q) <= h2.dist_to(**q)) };
+        let ((o1, o2), (m1, m2)) = (nearest(&self.original), nearest(&self.midpoints));
+        (Fitted { seg: h1, original: o1, midpoints: m1 }, Fitted { seg: h2, original: o2, midpoints: m2 })
+    }
+
+    /// Merges `next`, which starts where this segment ends, into this one if a single segment can
+    /// replace both within `tol` (see [`try_merge`]). Returns whether it did.
+    fn absorb(&mut self, next: &Fitted, tol: f64) -> bool {
+        let Some(mut merged) = try_merge(self, next, tol) else { return false };
+        // moved, not copied, so a long run of merges stays fast without thinning them
+        merged.midpoints = std::mem::take(&mut self.midpoints);
+        merged.midpoints.extend_from_slice(&next.midpoints);
+        *self = merged;
+        true
     }
 
     /// The original samples of `a` followed by those of `b`, thinned to at most `MAX_ORIGINAL`.
@@ -272,7 +300,13 @@ impl Path {
 #[derive(Clone, Debug)]
 pub enum Shape {
     Path(Path),
-    Circle { c: P, r: f64, layer: String },
+    Circle {
+        c: P,
+        r: f64,
+        layer: String,
+        /// The circle's Deviation, in drawing units: 0 for a circle that was drawn as one.
+        deviation: f64,
+    },
 }
 
 impl Shape {
@@ -286,6 +320,13 @@ impl Shape {
         match self {
             Shape::Path(p) => p.bbox(),
             Shape::Circle { c, r, .. } => BBox { min: *c - p(*r, *r), max: *c + p(*r, *r) },
+        }
+    }
+    /// The furthest any measured original point lies from the shape, in drawing units.
+    fn deviation(&self) -> f64 {
+        match self {
+            Shape::Path(path) => path.segs.iter().flat_map(|f| f.measured().map(|q| f.seg.dist_to(*q))).fold(0.0, f64::max),
+            Shape::Circle { deviation, .. } => *deviation,
         }
     }
 }
@@ -581,13 +622,13 @@ fn fit_points(pts: &[P], tol: f64) -> Vec<Fitted> {
         }
         match ja {
             Some((j, bu)) if j > jl => {
-                let original = q[i..=j].to_vec();
-                let (bu, _) = best_arc(q[i], q[j], bu, &original, tol);
-                out.push(Fitted::new(Seg::new(q[i], q[j], bu), original));
+                let vertices = &q[i..=j];
+                let (bu, _) = best_arc(q[i], q[j], bu, vertices, tol);
+                out.push(Fitted::tessellated(Seg::new(q[i], q[j], bu), vertices));
                 i = j;
             }
             _ => {
-                out.push(Fitted::new(Seg::new(q[i], q[jl], 0.0), q[i..=jl].to_vec()));
+                out.push(Fitted::tessellated(Seg::new(q[i], q[jl], 0.0), &q[i..=jl]));
                 i = jl;
             }
         }
@@ -682,6 +723,8 @@ fn fit_span(span: &Span, tol: f64, segs: &mut Vec<Fitted>) {
 
 // ---------------------------------------------------------------- merging
 
+/// The one segment that replaces both `f1` and `f2` within `tol`, if there is one. Its midpoints
+/// are left empty: [`Fitted::absorb`] moves them over.
 fn try_merge(f1: &Fitted, f2: &Fitted, tol: f64) -> Option<Fitted> {
     let (s1, s2) = (&f1.seg, &f2.seg);
     let l1 = s1.is_line();
@@ -754,24 +797,19 @@ impl Path {
             if let Some(a) = carried_start.take() {
                 f.seg.a = a;
             }
-            if let Some(last) = out.last() {
-                if let Some(m) = try_merge(last, &f, tol) {
-                    *out.last_mut().unwrap() = m;
-                    continue;
-                }
+            if out.last_mut().is_some_and(|last| last.absorb(&f, tol)) {
+                continue;
             }
             out.push(f);
         }
         if self.closed {
             while out.len() >= 2 {
-                let last = out.last().unwrap();
-                match try_merge(last, &out[0], tol) {
-                    Some(m) => {
-                        out.pop();
-                        out[0] = m;
-                    }
-                    None => break,
+                let mut last = out.pop().unwrap();
+                if !last.absorb(&out[0], tol) {
+                    out.push(last);
+                    break;
                 }
+                out[0] = last;
             }
         }
         self.segs = out;
@@ -830,6 +868,11 @@ impl Path {
             return None;
         }
         Some((c, r))
+    }
+
+    /// The furthest any measured original point of this path lies from the circle.
+    fn deviation_from_circle(&self, c: P, r: f64) -> f64 {
+        self.segs.iter().flat_map(Fitted::measured).map(|q| (q.dist(c) - r).abs()).fold(0.0, f64::max)
     }
 }
 
@@ -980,8 +1023,8 @@ fn meet(left: Fitted, right: Fitted, tol: f64) -> Vec<Fitted> {
         return vec![left, right];
     }
     let m = left.seg.b.lerp(right.seg.a, 0.5);
-    let l2 = Fitted::new(Seg { b: m, ..left.seg }, left.original.clone());
-    let r2 = Fitted::new(Seg { a: m, ..right.seg }, right.original.clone());
+    let l2 = Fitted { seg: Seg { b: m, ..left.seg }, ..left.clone() };
+    let r2 = Fitted { seg: Seg { a: m, ..right.seg }, ..right.clone() };
     if gap <= negligible(tol) || (stays_near(&l2, &left.seg, tol) && stays_near(&r2, &right.seg, tol)) {
         vec![l2, r2]
     } else {
@@ -1052,7 +1095,7 @@ pub fn clean(dwg: &Drawing, opt: &Options) -> CleanResult {
     let mut shapes: Vec<Shape> = Vec::new();
     for e in &dwg.entities {
         match convert_entity(e, tol) {
-            Converted::Circle(c, r) => shapes.push(Shape::Circle { c, r, layer: layer_of(e) }),
+            Converted::Circle(c, r) => shapes.push(Shape::Circle { c, r, layer: layer_of(e), deviation: 0.0 }),
             Converted::Segs(segs, closed) => {
                 if segs.is_empty() {
                     continue;
@@ -1088,7 +1131,8 @@ pub fn clean(dwg: &Drawing, opt: &Options) -> CleanResult {
             continue;
         }
         if let Some((c, r)) = path.as_circle(tol) {
-            shapes.push(Shape::Circle { c, r, layer: path.layer.clone() });
+            let deviation = path.deviation_from_circle(c, r);
+            shapes.push(Shape::Circle { c, r, layer: path.layer, deviation });
         } else {
             shapes.push(Shape::Path(path));
         }
@@ -1098,15 +1142,7 @@ pub fn clean(dwg: &Drawing, opt: &Options) -> CleanResult {
     }
 
     // 5. deviation report
-    for s in &shapes {
-        if let Shape::Path(path) = s {
-            for f in &path.segs {
-                for q in &f.original {
-                    stats.max_deviation = stats.max_deviation.max(units.to_mm(f.seg.dist_to(*q)));
-                }
-            }
-        }
-    }
+    stats.max_deviation = units.to_mm(shapes.iter().map(Shape::deviation).fold(0.0, f64::max));
 
     // 6. optional move to origin
     if opt.move_to_origin {
@@ -1205,6 +1241,56 @@ mod tests {
             }
             other => panic!("expected circle, got {other:?}"),
         }
+    }
+
+    /// The corners `from..=to` of a regular 36-gon of radius 10 around the origin.
+    fn corners_of_36(from: usize, to: usize) -> Vec<P> {
+        (from..=to).map(|i| on_circle(10.0, i as f64 * 10.0)).collect()
+    }
+
+    fn straight_poly(pts: Vec<P>, closed: bool) -> Entity {
+        let bulges = vec![0.0; pts.len()];
+        ent(Geom::Poly { pts, bulges, closed })
+    }
+
+    /// The 36-gon's edge midpoints are this far inside the circle through its corners: 0.0381.
+    fn assert_reports_the_36_gons_edge_midpoints(res: &CleanResult) {
+        let sagitta = 10.0 * (1.0 - 5f64.to_radians().cos());
+        assert!((res.stats.max_deviation - sagitta).abs() < 1e-9, "expected {sagitta}: {:?}", res.stats);
+    }
+
+    fn assert_circle_through_the_36_gons_corners(res: &CleanResult) {
+        match res.shapes[..] {
+            [Shape::Circle { c, r, .. }] => assert!(c.len() < 1e-9 && (r - 10.0).abs() < 1e-9, "c = {c:?}, r = {r}"),
+            _ => panic!("expected one circle: {:?}", res.shapes),
+        }
+    }
+
+    #[test]
+    fn a_tessellated_circle_reports_how_far_its_straight_edges_stray() {
+        let res = cleaned(vec![straight_poly(corners_of_36(0, 35), true)]);
+        assert_circle_through_the_36_gons_corners(&res);
+        assert_reports_the_36_gons_edge_midpoints(&res);
+    }
+
+    #[test]
+    fn a_tessellated_arc_reports_how_far_its_straight_edges_stray() {
+        let res = cleaned(vec![straight_poly(corners_of_36(0, 18), false)]);
+        assert_eq!((res.stats.open_paths, res.stats.arcs, res.stats.lines), (1, 1, 0), "{:?}", res.stats);
+        let arc = only_path(&res).segs().next().unwrap().arc().unwrap();
+        assert!((arc.r - 10.0).abs() < 1e-9, "the arc goes through the corners: {arc:?}");
+        assert_reports_the_36_gons_edge_midpoints(&res);
+    }
+
+    #[test]
+    fn a_tessellated_circle_joined_from_runs_still_reports_its_straight_edges() {
+        // three runs, the middle one drawn backwards: they are turned round, joined and merged
+        let mut backwards = corners_of_36(10, 25);
+        backwards.reverse();
+        let runs = [corners_of_36(0, 10), backwards, corners_of_36(25, 36)];
+        let res = cleaned(runs.map(|pts| straight_poly(pts, false)).to_vec());
+        assert_circle_through_the_36_gons_corners(&res);
+        assert_reports_the_36_gons_edge_midpoints(&res);
     }
 
     #[test]
@@ -1467,29 +1553,41 @@ mod tests {
         assert!(arc.original.iter().all(|q| (q.len() - 10.0).abs() < 1e-9), "{:?}", arc.original);
     }
 
+    /// The quarter arc, fitted to 7 vertices on it.
+    fn tessellated_quarter_arc() -> Fitted {
+        Fitted::tessellated(quarter_arc(), &quarter_arc().samples(6))
+    }
+
+    #[test]
+    fn a_segment_fitted_to_vertices_keeps_the_midpoints_between_them() {
+        let f = Fitted::tessellated(Seg::new(p(0.0, 0.0), p(6.0, 0.0), 0.0), &[p(0.0, 0.0), p(4.0, 0.0), p(6.0, 0.0)]);
+        assert_eq!(f.original, vec![p(0.0, 0.0), p(4.0, 0.0), p(6.0, 0.0)]);
+        assert_eq!(f.midpoints, vec![p(2.0, 0.0), p(5.0, 0.0)]);
+    }
+
     #[test]
     fn reversed_runs_the_original_samples_backwards() {
-        let f = Fitted::exact(quarter_arc());
+        let f = tessellated_quarter_arc();
         let r = f.reversed();
         assert_eq!((r.seg.a, r.seg.b, r.seg.bulge), (f.seg.b, f.seg.a, -f.seg.bulge));
-        let mut back = r.original.clone();
-        back.reverse();
-        assert_eq!(back, f.original);
+        let back = |pts: &[P]| pts.iter().rev().copied().collect::<Vec<P>>();
+        assert_eq!((back(&r.original), back(&r.midpoints)), (f.original, f.midpoints));
     }
 
     #[test]
     fn translate_moves_geometry_and_original_samples_together() {
-        let before = Fitted::exact(quarter_arc());
+        let before = tessellated_quarter_arc();
         let d = p(3.0, -2.0);
         let mut f = before.clone();
         f.translate(d);
         assert_eq!((f.seg.a, f.seg.b, f.seg.bulge), (before.seg.a + d, before.seg.b + d, before.seg.bulge));
-        assert_eq!(f.original, before.original.iter().map(|q| *q + d).collect::<Vec<P>>());
+        let moved = |pts: &[P]| pts.iter().map(|q| *q + d).collect::<Vec<P>>();
+        assert_eq!((f.original, f.midpoints), (moved(&before.original), moved(&before.midpoints)));
     }
 
     #[test]
     fn halves_give_each_original_sample_to_the_nearest_half() {
-        let f = Fitted::exact(quarter_arc());
+        let f = tessellated_quarter_arc();
         let (h1, h2) = f.halves();
         assert_eq!((h1.seg.a, h1.seg.b, h2.seg.b), (f.seg.a, h2.seg.a, f.seg.b));
         assert_eq!(h1.original.len() + h2.original.len(), f.original.len());
@@ -1499,6 +1597,7 @@ mod tests {
             let (d1, d2) = (h1.seg.dist_to(*q), h2.seg.dist_to(*q));
             assert!(if in1 { d1 <= d2 } else { d2 < d1 }, "{q:?} went to the further half");
         }
+        assert_eq!([&h1.midpoints[..], &h2.midpoints[..]], [&f.midpoints[..3], &f.midpoints[3..]]);
     }
 
     #[test]
