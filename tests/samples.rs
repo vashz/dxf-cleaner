@@ -72,6 +72,8 @@ fn illustrator_rounded_rect_and_hole_become_true_arcs() {
     let res = clean(&dwg, &Options::default());
     let s = &res.stats;
     assert_eq!((s.closed_paths, s.lines, s.arcs, s.circles), (1, 4, 4, 1), "{s:?}");
+    // the R20 hole strays furthest: a 4-Bezier circle is up to 0.000273 x r off a true one
+    assert!((0.0054..=0.0055).contains(&s.max_deviation), "{s:?}");
     for shape in &res.shapes {
         match shape {
             Shape::Circle { r, .. } => assert!((r - 20.0).abs() < 1e-6, "circle r = {r}"),

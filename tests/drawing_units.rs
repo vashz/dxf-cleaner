@@ -92,6 +92,16 @@ fn max_deviation_is_reported_in_mm() {
 }
 
 #[test]
+fn a_circles_deviation_is_reported_in_mm() {
+    // the R20 hole of the demo strays furthest, by 0.0055 mm
+    let mm = load("illustrator_rounded_demo.dxf");
+    let inches = scaled(&mm, 1.0 / 25.4, Some(INCH));
+    let (a, b) = (clean(&mm, &Options::default()), clean(&inches, &Options::default()));
+    assert!(a.stats.max_deviation > 0.005, "{:?}", a.stats);
+    assert!((a.stats.max_deviation - b.stats.max_deviation).abs() < 1e-6, "mm {:?}\ninches {:?}", a.stats, b.stats);
+}
+
+#[test]
 fn a_metre_drawing_does_not_join_ends_10_mm_apart() {
     let d = drawing(Some(METRE), vec![Geom::Line { a: p(0.0, 0.0), b: p(1.0, 0.0) }, Geom::Line { a: p(1.01, 0.0), b: p(2.0, 0.0) }]);
     let res = clean(&d, &Options::default());

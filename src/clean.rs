@@ -272,7 +272,13 @@ impl Path {
 #[derive(Clone, Debug)]
 pub enum Shape {
     Path(Path),
-    Circle { c: P, r: f64, layer: String },
+    Circle {
+        c: P,
+        r: f64,
+        layer: String,
+        /// The circle's Deviation, in drawing units: 0 for a circle that was drawn as one.
+        deviation: f64,
+    },
 }
 
 impl Shape {
@@ -286,6 +292,13 @@ impl Shape {
         match self {
             Shape::Path(p) => p.bbox(),
             Shape::Circle { c, r, .. } => BBox { min: *c - p(*r, *r), max: *c + p(*r, *r) },
+        }
+    }
+    /// The furthest any original sample lies from the shape, in drawing units.
+    fn deviation(&self) -> f64 {
+        match self {
+            Shape::Path(path) => path.segs.iter().flat_map(|f| f.original.iter().map(|q| f.seg.dist_to(*q))).fold(0.0, f64::max),
+            Shape::Circle { deviation, .. } => *deviation,
         }
     }
 }
@@ -831,6 +844,11 @@ impl Path {
         }
         Some((c, r))
     }
+
+    /// The furthest any original sample of this path lies from the circle.
+    fn deviation_from_circle(&self, c: P, r: f64) -> f64 {
+        self.segs.iter().flat_map(|f| &f.original).map(|q| (q.dist(c) - r).abs()).fold(0.0, f64::max)
+    }
 }
 
 // ---------------------------------------------------------------- joining
@@ -1052,7 +1070,7 @@ pub fn clean(dwg: &Drawing, opt: &Options) -> CleanResult {
     let mut shapes: Vec<Shape> = Vec::new();
     for e in &dwg.entities {
         match convert_entity(e, tol) {
-            Converted::Circle(c, r) => shapes.push(Shape::Circle { c, r, layer: layer_of(e) }),
+            Converted::Circle(c, r) => shapes.push(Shape::Circle { c, r, layer: layer_of(e), deviation: 0.0 }),
             Converted::Segs(segs, closed) => {
                 if segs.is_empty() {
                     continue;
@@ -1088,7 +1106,8 @@ pub fn clean(dwg: &Drawing, opt: &Options) -> CleanResult {
             continue;
         }
         if let Some((c, r)) = path.as_circle(tol) {
-            shapes.push(Shape::Circle { c, r, layer: path.layer.clone() });
+            let deviation = path.deviation_from_circle(c, r);
+            shapes.push(Shape::Circle { c, r, layer: path.layer, deviation });
         } else {
             shapes.push(Shape::Path(path));
         }
@@ -1098,15 +1117,7 @@ pub fn clean(dwg: &Drawing, opt: &Options) -> CleanResult {
     }
 
     // 5. deviation report
-    for s in &shapes {
-        if let Shape::Path(path) = s {
-            for f in &path.segs {
-                for q in &f.original {
-                    stats.max_deviation = stats.max_deviation.max(units.to_mm(f.seg.dist_to(*q)));
-                }
-            }
-        }
-    }
+    stats.max_deviation = units.to_mm(shapes.iter().map(Shape::deviation).fold(0.0, f64::max));
 
     // 6. optional move to origin
     if opt.move_to_origin {
@@ -1260,15 +1271,41 @@ mod tests {
         ent(Geom::Spline { degree: 3, knots, weights: vec![1.0; n], ctrl, fit: vec![], closed: false })
     }
 
+    /// An Illustrator-style circle: 4 cubic Beziers. Each one bulges past the true circle at two
+    /// places, by 0.00027253 x `r`.
+    fn bezier_circle(c: P, r: f64) -> Entity {
+        let k = 0.552_284_749_8 * r;
+        let pts = [
+            p(r, 0.0), p(r, k), p(k, r), p(0.0, r), p(-k, r), p(-r, k), p(-r, 0.0),
+            p(-r, -k), p(-k, -r), p(0.0, -r), p(k, -r), p(r, -k), p(r, 0.0),
+        ];
+        bezier_spline(pts.iter().map(|q| *q + c).collect())
+    }
+
+    #[test]
+    fn a_circle_reports_how_far_it_is_from_the_original_curve() {
+        let d = Drawing { entities: vec![bezier_circle(p(100.0, -50.0), 30.0)], ..Default::default() };
+        let res = clean(&d, &Options::default());
+        assert_eq!((res.stats.circles, res.shapes.len()), (1, 1), "{:?}", res.stats);
+        let peak = 0.00027253 * 30.0;
+        assert!((res.stats.max_deviation / peak - 1.0).abs() < 0.01, "peak {peak}: {:?}", res.stats);
+    }
+
+    #[test]
+    fn a_circle_removed_as_a_duplicate_is_left_out_of_the_max_deviation() {
+        let (c, r) = (p(0.0, 0.0), 30.0);
+        let d = Drawing { entities: vec![bezier_circle(c, r), ent(Geom::Circle { c, r })], ..Default::default() };
+        let res = clean(&d, &Options::default());
+        // the true circle is kept, and it is the original geometry itself
+        assert_eq!((res.stats.circles, res.stats.duplicates_removed), (1, 1), "{:?}", res.stats);
+        assert_eq!(res.stats.max_deviation, 0.0, "{:?}", res.stats);
+        let both = clean(&d, &Options { remove_duplicates: false, ..Options::default() });
+        assert!(both.stats.circles == 2 && both.stats.max_deviation > 0.0, "{:?}", both.stats);
+    }
+
     #[test]
     fn large_bezier_circle_and_freeform_within_tolerance() {
-        let k = 0.552_284_749_8;
-        let r = 250.0;
-        let pts = [
-            p(r, 0.0), p(r, k * r), p(k * r, r), p(0.0, r), p(-k * r, r), p(-r, k * r), p(-r, 0.0),
-            p(-r, -k * r), p(-k * r, -r), p(0.0, -r), p(k * r, -r), p(r, -k * r), p(r, 0.0),
-        ];
-        let circle = bezier_spline(pts.to_vec());
+        let circle = bezier_circle(p(0.0, 0.0), 250.0);
         let s_curve = bezier_spline(vec![p(0.0, 0.0), p(100.0, 0.0), p(0.0, 100.0), p(100.0, 100.0)]);
         let d = Drawing { entities: vec![circle, s_curve], ..Default::default() };
         let opt = Options::default();
